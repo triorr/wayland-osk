@@ -4,6 +4,9 @@ A small on-screen keyboard for Wayland, written in C. It floats above your
 windows without taking focus, follows your keyboard layout (French, Arabic,
 anything xkb knows), and lives in the system tray.
 
+![wayland-osk on KDE Plasma](docs/wayland-osk.png)
+![wayland-osk on KDE Plasma (arabic)](docs/wayland-osk-ar.png)
+
 - Full keyboard: function row, numbers, modifiers, navigation keys, arrows
 - Floating window you can drag by its title bar (mouse or touch)
 - Shows the characters of the **active layout**, including Shift, AltGr and
