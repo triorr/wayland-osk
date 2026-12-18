@@ -26,6 +26,8 @@
 #include "layer-shell-client-protocol.h"
 #include "relative-pointer-client-protocol.h"
 #include "cursor-shape-client-protocol.h"
+#include "xdg-shell-client-protocol.h"
+#include "xdg-decoration-client-protocol.h"
 
 #define WIDTH 900                 /* floating keyboard width */
 #define BAR 30                    /* drag bar height */
@@ -106,6 +108,12 @@ static int dragging;
 static int tray_ok;                 /* registered with a system tray */
 static void hide_keyboard(void);
 static struct wp_cursor_shape_manager_v1 *shape_manager;
+static struct xdg_wm_base *wm_base;
+static struct zxdg_decoration_manager_v1 *deco_manager;
+static struct wl_surface *about_surface;  /* the About window, while open */
+static struct wl_surface *ptr_surface;    /* surface under the pointer */
+static void about_click(double x, double y);
+static void show_about_notification(void);
 static struct wp_cursor_shape_device_v1 *shape_device;
 static double drag_x, drag_y;   /* where the drag wants the window */
 static double grab_x, grab_y;   /* touch only: where the finger landed */
@@ -533,6 +541,7 @@ static void release(void)
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial,
                       struct wl_surface *s, wl_fixed_t x, wl_fixed_t y)
 {
+    ptr_surface = s;
     px = wl_fixed_to_double(x);
     py = wl_fixed_to_double(y);
     /* Show the normal arrow, using the user's own cursor theme. */
@@ -543,6 +552,9 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial,
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial,
                       struct wl_surface *s)
 {
+    int in_about = ptr_surface && ptr_surface == about_surface;
+    ptr_surface = NULL;
+    if (in_about) return;
     /* Leaving while dragging the window itself does not count. */
     if (!dragging) used_outside |= armed & ~locked;
     release();
@@ -557,6 +569,10 @@ static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial,
                        uint32_t t, uint32_t button, uint32_t state)
 {
     if (button != BTN_LEFT) return;
+    if (ptr_surface && ptr_surface == about_surface) { /* not a key press */
+        if (state == WL_POINTER_BUTTON_STATE_PRESSED) about_click(px, py);
+        return;
+    }
     if (state == WL_POINTER_BUTTON_STATE_PRESSED) press(px, py);
     else release();
 }
@@ -589,6 +605,10 @@ static void touch_down(void *d, struct wl_touch *t, uint32_t serial,
                        uint32_t time, struct wl_surface *s, int32_t id,
                        wl_fixed_t x, wl_fixed_t y)
 {
+    if (s && s == about_surface) { /* not a key press */
+        about_click(wl_fixed_to_double(x), wl_fixed_to_double(y));
+        return;
+    }
     if (finger != -1) return;
     finger = id;
     press(wl_fixed_to_double(x), wl_fixed_to_double(y));
@@ -703,6 +723,7 @@ static void hide_keyboard(void)
     dragging = 0;
     zwlr_layer_surface_v1_destroy(layer_surface);
     wl_surface_destroy(surface);
+    if (ptr_surface == surface) ptr_surface = NULL;
     layer_surface = NULL;
     surface = NULL;
 }
@@ -836,6 +857,148 @@ static int on_nothing(sd_bus_message *m, void *ud, sd_bus_error *err)
     return sd_bus_reply_method_return(m, NULL);
 }
 
+/* ---------- About window ---------- */
+/* A plain xdg-shell window, drawn like the keyboard: no GUI toolkit. */
+
+#define ABOUT_W 420
+#define ABOUT_H 240
+
+static struct xdg_surface *about_xdg;
+static struct xdg_toplevel *about_top;
+static struct zxdg_toplevel_decoration_v1 *about_deco;
+static int about_w = ABOUT_W, about_h = ABOUT_H;
+
+static void wm_ping(void *d, struct xdg_wm_base *b, uint32_t serial)
+{
+    xdg_wm_base_pong(b, serial); /* proves we are not stuck */
+}
+static const struct xdg_wm_base_listener wm_base_listener = { wm_ping };
+
+static void about_button(double *x, double *y, double *w, double *h)
+{
+    *w = 100;
+    *h = 34;
+    *x = (about_w - *w) / 2;
+    *y = about_h - *h - 18;
+}
+
+static void close_about(void)
+{
+    if (!about_surface) return;
+    if (ptr_surface == about_surface) ptr_surface = NULL;
+    if (about_deco) zxdg_toplevel_decoration_v1_destroy(about_deco);
+    xdg_toplevel_destroy(about_top);
+    xdg_surface_destroy(about_xdg);
+    wl_surface_destroy(about_surface);
+    about_deco = NULL;
+    about_top = NULL;
+    about_xdg = NULL;
+    about_surface = NULL;
+}
+
+static void about_click(double x, double y)
+{
+    double bx, by, bw, bh;
+    about_button(&bx, &by, &bw, &bh);
+    if (x >= bx && x < bx + bw && y >= by && y < by + bh) close_about();
+}
+
+static void draw_about(void)
+{
+    if (!about_surface) return;
+    int stride = about_w * 4, size = stride * about_h;
+    int fd = memfd_create("osk-about", MFD_CLOEXEC);
+    if (fd < 0 || ftruncate(fd, size) < 0) { perror("shm"); return; }
+    void *mem = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (mem == MAP_FAILED) { perror("mmap"); close(fd); return; }
+
+    cairo_surface_t *cs = cairo_image_surface_create_for_data(
+        mem, CAIRO_FORMAT_ARGB32, about_w, about_h, stride);
+    cairo_t *cr = cairo_create(cs);
+    cairo_set_source_rgb(cr, 0.12, 0.12, 0.14);
+    cairo_paint(cr);
+
+    double cx = about_w / 2.0, cy = about_h / 2.0;
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    text_at(cr, "wayland-osk", cx, cy - 70, 26, 1);
+    text_at(cr, "A small on-screen keyboard for Wayland.", cx, cy - 22, 15, 1);
+    text_at(cr, "Public domain (The Unlicense).", cx, cy + 6, 15, 1);
+    text_at(cr, "Mostly written with the help of an AI assistant.", cx,
+            cy + 34, 15, 1);
+
+    double bx, by, bw, bh;
+    about_button(&bx, &by, &bw, &bh);
+    cairo_set_source_rgb(cr, 0.22, 0.32, 0.55);
+    cairo_rectangle(cr, bx, by, bw, bh);
+    cairo_fill(cr);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    text_at(cr, "Close", bx + bw / 2, by + bh / 2, 15, 1);
+    cairo_destroy(cr);
+    cairo_surface_destroy(cs);
+
+    struct wl_shm_pool *pool = wl_shm_create_pool(shm, fd, size);
+    struct wl_buffer *buf = wl_shm_pool_create_buffer(
+        pool, 0, about_w, about_h, stride, WL_SHM_FORMAT_ARGB8888);
+    wl_buffer_add_listener(buf, &buffer_listener, NULL);
+    wl_shm_pool_destroy(pool);
+    munmap(mem, size);
+    close(fd);
+
+    wl_surface_attach(about_surface, buf, 0, 0);
+    wl_surface_damage(about_surface, 0, 0, about_w, about_h);
+    wl_surface_commit(about_surface);
+}
+
+static void about_xdg_configure(void *d, struct xdg_surface *xs,
+                                uint32_t serial)
+{
+    xdg_surface_ack_configure(xs, serial);
+    draw_about();
+}
+static const struct xdg_surface_listener about_xdg_listener = {
+    about_xdg_configure,
+};
+
+static void about_top_configure(void *d, struct xdg_toplevel *t, int32_t w,
+                                int32_t h, struct wl_array *states)
+{
+    if (w > 0 && h > 0) { /* a tiling compositor may pick the size */
+        about_w = w;
+        about_h = h;
+    }
+}
+static void about_top_close(void *d, struct xdg_toplevel *t)
+{
+    close_about(); /* the title bar's close button */
+}
+static const struct xdg_toplevel_listener about_top_listener = {
+    .configure = about_top_configure, .close = about_top_close,
+};
+
+static void show_about(void)
+{
+    if (about_surface) return; /* already open */
+    if (!wm_base) { show_about_notification(); return; }
+    about_w = ABOUT_W;
+    about_h = ABOUT_H;
+    about_surface = wl_compositor_create_surface(compositor);
+    about_xdg = xdg_wm_base_get_xdg_surface(wm_base, about_surface);
+    xdg_surface_add_listener(about_xdg, &about_xdg_listener, NULL);
+    about_top = xdg_surface_get_toplevel(about_xdg);
+    xdg_toplevel_add_listener(about_top, &about_top_listener, NULL);
+    xdg_toplevel_set_title(about_top, "About wayland-osk");
+    xdg_toplevel_set_app_id(about_top, "wayland-osk");
+    xdg_toplevel_set_min_size(about_top, ABOUT_W, ABOUT_H);
+    xdg_toplevel_set_max_size(about_top, ABOUT_W, ABOUT_H); /* fixed size */
+    if (deco_manager) { /* ask for a normal title bar */
+        about_deco = zxdg_decoration_manager_v1_get_toplevel_decoration(
+            deco_manager, about_top);
+        zxdg_toplevel_decoration_v1_set_mode(about_deco,
+            ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
+    wl_surface_commit(about_surface); /* drawn on the first configure */
+}
+
 /* ---------- tray menu (com.canonical.dbusmenu) ---------- */
 /* Right-clicking the tray icon asks the app for this menu and draws it
  * itself. Items: About, separator, Quit. */
@@ -847,8 +1010,8 @@ static const struct { const char *label, *icon; } menu_items[MENU_N] = {
     [MENU_QUIT]  = { "Quit", "application-exit" },
 };
 
-/* About is a desktop notification: no GUI toolkit needed. */
-static void show_about(void)
+/* Fallback when the compositor has no xdg-shell: a notification. */
+static void show_about_notification(void)
 {
     if (!bus) return;
     sd_bus_message *m = NULL;
@@ -1306,6 +1469,8 @@ static void global_add(void *d, struct wl_registry *reg, uint32_t name,
     BIND(layer_shell, zwlr_layer_shell_v1_interface);
     BIND(relative_manager, zwp_relative_pointer_manager_v1_interface);
     BIND(shape_manager, wp_cursor_shape_manager_v1_interface);
+    BIND(wm_base, xdg_wm_base_interface);
+    BIND(deco_manager, zxdg_decoration_manager_v1_interface);
 }
 static void global_remove(void *d, struct wl_registry *r, uint32_t name) {}
 static const struct wl_registry_listener registry_listener = {
@@ -1325,6 +1490,7 @@ int main(void)
     struct wl_registry *registry = wl_display_get_registry(display);
     wl_registry_add_listener(registry, &registry_listener, NULL);
     wl_display_roundtrip(display);
+    if (wm_base) xdg_wm_base_add_listener(wm_base, &wm_base_listener, NULL);
 
     if (!compositor || !shm || !seat || !layer_shell ||
         !relative_manager) {
@@ -1361,6 +1527,7 @@ int main(void)
     sigaction(SIGTERM, &sa, NULL);
 
     run_loop(display);
+    close_about();
     release_modifiers(1);
     /* Closing the bus connection removes the tray icon at once. */
     if (bus) sd_bus_flush_close_unref(bus);

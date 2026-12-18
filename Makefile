@@ -13,7 +13,8 @@ PROTOCOLS := \
     xdg-shell:$(WP)/stable/xdg-shell/xdg-shell.xml \
     relative-pointer:$(WP)/unstable/relative-pointer/relative-pointer-unstable-v1.xml \
     cursor-shape:$(WP)/staging/cursor-shape/cursor-shape-v1.xml \
-    tablet:$(WP)/unstable/tablet/tablet-unstable-v2.xml
+    tablet:$(WP)/unstable/tablet/tablet-unstable-v2.xml \
+    xdg-decoration:$(WP)/unstable/xdg-decoration/xdg-decoration-unstable-v1.xml
 
 NAMES := $(foreach p,$(PROTOCOLS),$(firstword $(subst :, ,$(p))))
 GEN_C := $(foreach n,$(NAMES),build/$(n)-protocol.c)
