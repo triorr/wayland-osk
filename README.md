@@ -85,9 +85,21 @@ rule that grants access to your seat user, and be aware of the same trade-off.
 ## Using it
 
 - **Drag bar:** hold the "Drag to move" bar and move it anywhere on the screen.
-- **Modifiers:** tap Ctrl, Shift, Alt, AltGr or Super, then the next key. For
-  Ctrl+C, tap Ctrl and then C. Tap Super twice to send it on its own (for
-  example to open the application launcher).
+- **Modifiers** (Ctrl, Shift, Alt, AltGr, Super) cycle with each tap:
+  1. **Latched** (grey): applies to the next key only, then releases. For
+     Ctrl+C, tap Ctrl, then C.
+  2. **Locked** (blue): stays down until you tap it again, for repeated
+     shortcuts or Ctrl+Shift+arrows.
+  3. Released.
+
+  If the pointer left the keyboard while a modifier was latched (you used it
+  in another window), the next tap releases it straight away instead of
+  locking it. Touch input cannot detect this.
+
+  A held modifier is really held down, so it also applies to mouse clicks
+  and drags in other windows (Ctrl+click, column selection in an editor).
+  Locked modifiers are released when the keyboard is hidden or quits. To tap
+  Super on its own, for example to open the launcher, tap it three times.
 - **Key repeat:** hold an arrow or Backspace and the focused application
   repeats it.
 - **Layout button** (left of the bar): asks Plasma to switch to the next

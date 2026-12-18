@@ -13,6 +13,7 @@
 #include <ctype.h>
 #include <pango/pangocairo.h>
 #include <poll.h>
+#include <signal.h>
 #include <string.h>
 #include <systemd/sd-bus.h>
 #include <xkbcommon/xkbcommon.h>
@@ -85,8 +86,15 @@ static struct wl_surface *surface;
 static struct zwlr_layer_shell_v1 *layer_shell;
 static int uinput_fd = -1;
 
-static int width, running = 1, caps;
-static unsigned armed; /* bit i set = modifiers[i] is armed */
+static int width, caps;
+static volatile sig_atomic_t running = 1;
+/* Bit i set = modifiers[i] is held down by us. Latched modifiers are
+ * released after the next normal key; locked ones stay until tapped again. */
+static unsigned armed, locked;
+/* Latched modifiers that were still latched when the pointer left the
+ * window: the user has probably used them outside. Tapping one of those
+ * releases it instead of locking it. */
+static unsigned used_outside;
 static const struct key *held;
 static double px, py;
 
@@ -340,7 +348,10 @@ static void draw(void)
             int lit = k == held || (m >= 0 && (armed & (1u << m))) ||
                       (k->code == KEY_CAPSLOCK && caps);
             double g = lit ? 0.50 : 0.26;
-            cairo_set_source_rgb(cr, g, g, g + 0.04);
+            if (m >= 0 && (locked & (1u << m)))
+                cairo_set_source_rgb(cr, 0.25, 0.45, 0.80); /* locked */
+            else
+                cairo_set_source_rgb(cr, g, g, g + 0.04);
             cairo_rectangle(cr, x + 3, y + 3, w - 6, h - 6);
             cairo_fill(cr);
 
@@ -408,10 +419,18 @@ static void uinput_init(void)
     if (!ok) { perror("uinput setup"); exit(1); }
 }
 
-static void send_modifiers(int down)
+/* Let go of latched modifiers; with all set, of locked ones too. */
+static void release_modifiers(int all)
 {
-    for (int i = 0; i < NMODS; i++)
-        if (armed & (1u << i)) send_key(modifiers[i], down);
+    for (int i = 0; i < NMODS; i++) {
+        unsigned bit = 1u << i;
+        if ((armed & bit) && (all || !(locked & bit))) {
+            send_key(modifiers[i], 0);
+            armed &= ~bit;
+            locked &= ~bit;
+            used_outside &= ~bit;
+        }
+    }
 }
 
 /* ---------- moving ---------- */
@@ -468,18 +487,24 @@ static void press(double x, double y)
 
             int m = mod_index(held->code);
             if (m < 0) {
-                send_modifiers(1);
                 send_key(held->code, 1);
             } else {
-                int meta = held->code == KEY_LEFTMETA ||
-                           held->code == KEY_RIGHTMETA;
-                /* Super tapped twice: send it alone (app launcher). */
-                if (meta && (armed & (1u << m))) {
-                    send_modifiers(1);
-                    send_modifiers(0);
-                    armed = 0;
+                /* Taps cycle: off -> latched (next key only) -> locked ->
+                 * off. The modifier really is held down meanwhile, so it
+                 * also applies to mouse clicks and drags in other windows
+                 * (Ctrl+click, column selection...). */
+                unsigned bit = 1u << m;
+                if (!(armed & bit)) {
+                    send_key(held->code, 1);
+                    armed |= bit;
+                    used_outside &= ~bit;
+                } else if (!(locked & bit) && !(used_outside & bit)) {
+                    locked |= bit;
                 } else {
-                    armed ^= 1u << m;
+                    send_key(held->code, 0);
+                    armed &= ~bit;
+                    locked &= ~bit;
+                    used_outside &= ~bit;
                 }
             }
             draw();
@@ -496,8 +521,7 @@ static void release(void)
     if (!held) return;
     if (mod_index(held->code) < 0) {
         send_key(held->code, 0);
-        send_modifiers(0);
-        armed = 0;
+        release_modifiers(0);
         if (held->code == KEY_CAPSLOCK) caps = !caps;
     }
     held = NULL;
@@ -517,7 +541,12 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial,
             WP_CURSOR_SHAPE_DEVICE_V1_SHAPE_DEFAULT);
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial,
-                      struct wl_surface *s) { release(); }
+                      struct wl_surface *s)
+{
+    /* Leaving while dragging the window itself does not count. */
+    if (!dragging) used_outside |= armed & ~locked;
+    release();
+}
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t t,
                        wl_fixed_t x, wl_fixed_t y)
 {
@@ -668,13 +697,10 @@ static const struct zwlr_layer_surface_v1_listener layer_listener = {
 static void hide_keyboard(void)
 {
     if (!surface) return;
-    if (held) { /* never leave a key stuck down */
-        if (mod_index(held->code) < 0) send_key(held->code, 0);
-        send_modifiers(0);
-        held = NULL;
-    }
+    if (held && mod_index(held->code) < 0) send_key(held->code, 0);
+    held = NULL;
+    release_modifiers(1); /* never leave a modifier stuck down */
     dragging = 0;
-    armed = 0;
     zwlr_layer_surface_v1_destroy(layer_surface);
     wl_surface_destroy(surface);
     layer_surface = NULL;
@@ -1078,6 +1104,11 @@ static const struct wl_registry_listener registry_listener = {
     global_add, global_remove,
 };
 
+static void on_signal(int sig)
+{
+    running = 0;
+}
+
 int main(void)
 {
     struct wl_display *display = wl_display_connect(NULL);
@@ -1116,7 +1147,13 @@ int main(void)
     zwlr_layer_surface_v1_add_listener(layer_surface, &layer_listener, NULL);
     wl_surface_commit(surface);
 
+    /* Ctrl+C or kill must not leave a locked modifier held down. */
+    struct sigaction sa = { .sa_handler = on_signal };
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
+
     run_loop(display);
+    release_modifiers(1);
 
     wl_display_disconnect(display);
     return 0;
