@@ -106,7 +106,9 @@ rule that grants access to your seat user, and be aware of the same trade-off.
   layout. The labels follow when Plasma announces the change, so switching
   with your normal shortcut works too.
 - **X button:** hides the keyboard to the tray. If no tray is found, it quits.
-- **Tray icon:** left-click shows or hides the keyboard. Middle-click quits.
+- **Tray icon:** left-click shows or hides the keyboard. Right-click opens a
+  menu with **About** (shown as a desktop notification) and **Quit**, which
+  closes the program completely. Middle-click also quits.
 
 ## Layouts
 

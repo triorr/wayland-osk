@@ -799,7 +799,7 @@ static int sni_get(sd_bus *b, const char *path, const char *iface,
     if (!strcmp(prop, "ItemIsMenu"))
         return sd_bus_message_append(reply, "b", 0);
     if (!strcmp(prop, "Menu"))
-        return sd_bus_message_append(reply, "o", "/NO_DMENU");
+        return sd_bus_message_append(reply, "o", "/MenuBar");
     if (!strcmp(prop, "IconPixmap"))
         return append_pixmaps(reply);
     if (!strcmp(prop, "ToolTip")) {
@@ -835,6 +835,211 @@ static int on_nothing(sd_bus_message *m, void *ud, sd_bus_error *err)
 {
     return sd_bus_reply_method_return(m, NULL);
 }
+
+/* ---------- tray menu (com.canonical.dbusmenu) ---------- */
+/* Right-clicking the tray icon asks the app for this menu and draws it
+ * itself. Items: About, separator, Quit. */
+
+enum { MENU_ROOT, MENU_ABOUT, MENU_SEP, MENU_QUIT, MENU_N };
+
+static const struct { const char *label, *icon; } menu_items[MENU_N] = {
+    [MENU_ABOUT] = { "About", "help-about" },
+    [MENU_QUIT]  = { "Quit", "application-exit" },
+};
+
+/* About is a desktop notification: no GUI toolkit needed. */
+static void show_about(void)
+{
+    if (!bus) return;
+    sd_bus_message *m = NULL;
+    if (sd_bus_message_new_method_call(bus, &m, "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications", "org.freedesktop.Notifications",
+            "Notify") < 0)
+        return;
+    sd_bus_message_append(m, "susss", "wayland-osk", 0u, "input-keyboard",
+        "wayland-osk",
+        "A small on-screen keyboard for Wayland.\n"
+        "Public domain (The Unlicense).\n"
+        "Mostly written with the help of an AI assistant.");
+    sd_bus_message_open_container(m, 'a', "s");
+    sd_bus_message_close_container(m);
+    sd_bus_message_open_container(m, 'a', "{sv}");
+    sd_bus_message_close_container(m);
+    sd_bus_message_append(m, "i", 10000);
+    sd_bus_call_async(bus, NULL, m, NULL, NULL, 0);
+    sd_bus_message_unref(m);
+}
+
+static void menu_clicked(int id)
+{
+    if (id == MENU_ABOUT) show_about();
+    else if (id == MENU_QUIT) running = 0; /* the main loop ends, the
+                                              process exits */
+}
+
+static int append_menu_props(sd_bus_message *m, int id)
+{
+    int r = sd_bus_message_open_container(m, 'a', "{sv}");
+    if (r < 0) return r;
+    if (id == MENU_ROOT) {
+        r = sd_bus_message_append(m, "{sv}", "children-display", "s", "submenu");
+    } else if (id == MENU_SEP) {
+        r = sd_bus_message_append(m, "{sv}", "type", "s", "separator");
+    } else {
+        r = sd_bus_message_append(m, "{sv}", "label", "s", menu_items[id].label);
+        if (r >= 0)
+            r = sd_bus_message_append(m, "{sv}", "icon-name", "s",
+                                      menu_items[id].icon);
+    }
+    if (r < 0) return r;
+    return sd_bus_message_close_container(m);
+}
+
+/* One menu node: (id, properties, children). Only the root has children. */
+static int append_menu_item(sd_bus_message *m, int id, int with_children)
+{
+    int r = sd_bus_message_open_container(m, 'r', "ia{sv}av");
+    if (r < 0) return r;
+    if ((r = sd_bus_message_append(m, "i", id)) < 0) return r;
+    if ((r = append_menu_props(m, id)) < 0) return r;
+    if ((r = sd_bus_message_open_container(m, 'a', "v")) < 0) return r;
+    if (with_children)
+        for (int c = 1; c < MENU_N; c++) {
+            if ((r = sd_bus_message_open_container(m, 'v', "(ia{sv}av)")) < 0)
+                return r;
+            if ((r = append_menu_item(m, c, 0)) < 0) return r;
+            if ((r = sd_bus_message_close_container(m)) < 0) return r;
+        }
+    if ((r = sd_bus_message_close_container(m)) < 0) return r;
+    return sd_bus_message_close_container(m);
+}
+
+static int menu_get_layout(sd_bus_message *m, void *ud, sd_bus_error *err)
+{
+    int32_t parent, depth;
+    if (sd_bus_message_read(m, "ii", &parent, &depth) < 0 ||
+        parent < 0 || parent >= MENU_N)
+        return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_INVALID_ARGS,
+                                          "no such menu item");
+    sd_bus_message *reply = NULL;
+    int r = sd_bus_message_new_method_return(m, &reply);
+    if (r < 0) return r;
+    r = sd_bus_message_append(reply, "u", 1);
+    if (r >= 0) r = append_menu_item(reply, parent, parent == MENU_ROOT);
+    if (r >= 0) r = sd_bus_send(NULL, reply, NULL);
+    sd_bus_message_unref(reply);
+    return r;
+}
+
+static int menu_get_group_properties(sd_bus_message *m, void *ud,
+                                     sd_bus_error *err)
+{
+    int ids[MENU_N], n = 0;
+    int32_t id;
+    if (sd_bus_message_enter_container(m, 'a', "i") >= 0) {
+        while (n < MENU_N && sd_bus_message_read(m, "i", &id) > 0)
+            if (id >= 0 && id < MENU_N) ids[n++] = id;
+    }
+    if (n == 0) /* empty list means all items */
+        for (; n < MENU_N; n++) ids[n] = n;
+
+    sd_bus_message *reply = NULL;
+    int r = sd_bus_message_new_method_return(m, &reply);
+    if (r < 0) return r;
+    r = sd_bus_message_open_container(reply, 'a', "(ia{sv})");
+    for (int i = 0; r >= 0 && i < n; i++) {
+        if ((r = sd_bus_message_open_container(reply, 'r', "ia{sv}")) < 0) break;
+        if ((r = sd_bus_message_append(reply, "i", ids[i])) < 0) break;
+        if ((r = append_menu_props(reply, ids[i])) < 0) break;
+        r = sd_bus_message_close_container(reply);
+    }
+    if (r >= 0) r = sd_bus_message_close_container(reply);
+    if (r >= 0) r = sd_bus_send(NULL, reply, NULL);
+    sd_bus_message_unref(reply);
+    return r;
+}
+
+static int menu_event(sd_bus_message *m, void *ud, sd_bus_error *err)
+{
+    int32_t id;
+    const char *event;
+    if (sd_bus_message_read(m, "is", &id, &event) >= 0 &&
+        !strcmp(event, "clicked"))
+        menu_clicked(id);
+    return sd_bus_reply_method_return(m, NULL);
+}
+
+static int menu_event_group(sd_bus_message *m, void *ud, sd_bus_error *err)
+{
+    if (sd_bus_message_enter_container(m, 'a', "(isvu)") >= 0) {
+        int32_t id;
+        const char *event;
+        while (sd_bus_message_enter_container(m, 'r', "isvu") > 0) {
+            if (sd_bus_message_read(m, "is", &id, &event) >= 0 &&
+                !strcmp(event, "clicked"))
+                menu_clicked(id);
+            sd_bus_message_skip(m, "vu");
+            sd_bus_message_exit_container(m);
+        }
+    }
+    return sd_bus_reply_method_return(m, "ai", 0);
+}
+
+static int menu_about_to_show(sd_bus_message *m, void *ud, sd_bus_error *err)
+{
+    return sd_bus_reply_method_return(m, "b", 0);
+}
+
+static int menu_about_to_show_group(sd_bus_message *m, void *ud,
+                                    sd_bus_error *err)
+{
+    return sd_bus_reply_method_return(m, "aiai", 0, 0);
+}
+
+static int menu_get_property(sd_bus_message *m, void *ud, sd_bus_error *err)
+{
+    return sd_bus_reply_method_errorf(m, SD_BUS_ERROR_UNKNOWN_PROPERTY,
+                                      "not supported");
+}
+
+static int menu_prop_get(sd_bus *b, const char *path, const char *iface,
+                         const char *prop, sd_bus_message *reply, void *ud,
+                         sd_bus_error *err)
+{
+    if (!strcmp(prop, "Version"))
+        return sd_bus_message_append(reply, "u", 3);
+    if (!strcmp(prop, "TextDirection"))
+        return sd_bus_message_append(reply, "s", "ltr");
+    if (!strcmp(prop, "Status"))
+        return sd_bus_message_append(reply, "s", "normal");
+    return sd_bus_message_append(reply, "as", 0); /* IconThemePath */
+}
+
+#define MPROP(name, sig) \
+    SD_BUS_PROPERTY(name, sig, menu_prop_get, 0, SD_BUS_VTABLE_PROPERTY_CONST)
+static const sd_bus_vtable menu_vtable[] = {
+    SD_BUS_VTABLE_START(0),
+    MPROP("Version", "u"), MPROP("TextDirection", "s"), MPROP("Status", "s"),
+    MPROP("IconThemePath", "as"),
+    SD_BUS_METHOD("GetLayout", "iias", "u(ia{sv}av)", menu_get_layout,
+                  SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetGroupProperties", "aias", "a(ia{sv})",
+                  menu_get_group_properties, SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("GetProperty", "is", "v", menu_get_property,
+                  SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("Event", "isvu", "", menu_event,
+                  SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("EventGroup", "a(isvu)", "ai", menu_event_group,
+                  SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("AboutToShow", "i", "b", menu_about_to_show,
+                  SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_METHOD("AboutToShowGroup", "ai", "aiai", menu_about_to_show_group,
+                  SD_BUS_VTABLE_UNPRIVILEGED),
+    SD_BUS_SIGNAL("ItemsPropertiesUpdated", "a(ia{sv})a(ias)", 0),
+    SD_BUS_SIGNAL("LayoutUpdated", "ui", 0),
+    SD_BUS_SIGNAL("ItemActivationRequested", "iu", 0),
+    SD_BUS_VTABLE_END
+};
 
 #define PROP(name, sig) \
     SD_BUS_PROPERTY(name, sig, sni_get, 0, SD_BUS_VTABLE_PROPERTY_CONST)
@@ -1025,6 +1230,9 @@ static void tray_init(void)
     if (sd_bus_add_object_vtable(bus, NULL, "/StatusNotifierItem",
                                  "org.kde.StatusNotifierItem", sni_vtable,
                                  NULL) < 0 ||
+        sd_bus_add_object_vtable(bus, NULL, "/MenuBar",
+                                 "com.canonical.dbusmenu", menu_vtable,
+                                 NULL) < 0 ||
         sd_bus_request_name(bus, item_name, 0) < 0) {
         fputs("note: cannot export tray icon\n", stderr);
         sd_bus_unref(bus);
@@ -1154,6 +1362,9 @@ int main(void)
 
     run_loop(display);
     release_modifiers(1);
+    /* Closing the bus connection removes the tray icon at once. */
+    if (bus) sd_bus_flush_close_unref(bus);
+    ioctl(uinput_fd, UI_DEV_DESTROY);
 
     wl_display_disconnect(display);
     return 0;
